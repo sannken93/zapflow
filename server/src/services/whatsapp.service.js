@@ -2,119 +2,125 @@ const axios = require('axios');
 
 const WAHA_URL = process.env.WAHA_URL || 'http://localhost:3000';
 const WAHA_KEY = process.env.WAHA_API_KEY || 'zapflow123';
-const SESSION   = 'default';
 
-const waha = axios.create({
-  baseURL: WAHA_URL,
-  headers: { 'X-Api-Key': WAHA_KEY, 'Content-Type': 'application/json' },
-  timeout: 20000,
-});
+// QR codes por sessão armazenados em memória
+const qrCache = {};
 
-async function getSessionStatus() {
+function waha(sessionName) {
+  return axios.create({
+    baseURL: WAHA_URL,
+    headers: { 'X-Api-Key': WAHA_KEY, 'Content-Type': 'application/json' },
+    timeout: 20000,
+  });
+}
+
+function storeQR(sessionName, qrString) {
+  qrCache[sessionName] = qrString;
+  console.log(`[waha] QR recebido para sessão ${sessionName}`);
+}
+
+function clearQR(sessionName) {
+  delete qrCache[sessionName];
+}
+
+async function getSessionStatus(sessionName) {
   try {
-    const { data } = await waha.get(`/api/sessions/${SESSION}`);
-    return data.status; // STOPPED | STARTING | SCAN_QR_CODE | WORKING | FAILED
+    const { data } = await waha(sessionName).get(`/api/sessions/${sessionName}`);
+    return data.status;
   } catch (e) {
     if (e.response?.status === 404) return 'NOT_FOUND';
     throw e;
   }
 }
 
-// Para e recria a sessão do zero (resolve travamento em STARTING)
-async function forceRestartSession() {
-  console.log('[waha] Forçando restart da sessão...');
-  try { await waha.post(`/api/sessions/${SESSION}/stop`); } catch { /* ignora */ }
+async function forceRestartSession(sessionName) {
+  console.log(`[waha] Reiniciando sessão ${sessionName}...`);
+  clearQR(sessionName);
+  try { await waha(sessionName).post(`/api/sessions/${sessionName}/stop`); } catch { /* ignora */ }
   await new Promise(r => setTimeout(r, 1500));
-  try { await waha.delete(`/api/sessions/${SESSION}`); } catch { /* ignora */ }
+  try { await waha(sessionName).delete(`/api/sessions/${sessionName}`); } catch { /* ignora */ }
   await new Promise(r => setTimeout(r, 1000));
-  try { await waha.post('/api/sessions', { name: SESSION }); } catch { /* ignora */ }
+  try { await waha(sessionName).post('/api/sessions', { name: sessionName }); } catch { /* ignora */ }
   await new Promise(r => setTimeout(r, 1500));
-  console.log('[waha] Sessão recriada.');
+  console.log(`[waha] Sessão ${sessionName} recriada.`);
 }
 
-async function ensureStarted() {
-  const status = await getSessionStatus();
+async function ensureStarted(sessionName) {
+  const status = await getSessionStatus(sessionName);
   if (status === 'WORKING') return;
   if (status === 'NOT_FOUND' || status === 'STOPPED') {
     if (status === 'NOT_FOUND') {
-      await waha.post('/api/sessions', { name: SESSION });
+      await waha(sessionName).post('/api/sessions', { name: sessionName });
       await new Promise(r => setTimeout(r, 1000));
     }
-    await waha.post(`/api/sessions/${SESSION}/start`).catch(() => {});
+    await waha(sessionName).post(`/api/sessions/${sessionName}/start`).catch(() => {});
   }
   if (status === 'FAILED') {
-    await forceRestartSession();
+    await forceRestartSession(sessionName);
   }
 }
 
-async function connectInstance() {
-  await ensureStarted();
+async function connectInstance(sessionName) {
+  await ensureStarted(sessionName);
 }
 
-async function getInstanceStatus() {
-  const status = await getSessionStatus();
-  if (status === 'WORKING') return { status: 'open', qr: null };
+async function getInstanceStatus(sessionName) {
+  const status = await getSessionStatus(sessionName);
+
+  if (status === 'WORKING') {
+    clearQR(sessionName);
+    return { status: 'open', qr: null };
+  }
+
   if (status === 'SCAN_QR_CODE') {
+    if (qrCache[sessionName]) {
+      try {
+        const QRCode = require('qrcode');
+        const qrImage = await QRCode.toDataURL(qrCache[sessionName], {
+          width: 400,
+          margin: 2,
+          color: { dark: '#000000', light: '#ffffff' },
+        });
+        return { status: 'qr', qr: qrImage };
+      } catch { /* cai no fallback */ }
+    }
     try {
-      const { data } = await waha.get(`/api/screenshot?session=${SESSION}`, { responseType: 'arraybuffer' });
+      const { data } = await waha(sessionName).get(`/api/screenshot?session=${sessionName}`, { responseType: 'arraybuffer' });
       const qr = 'data:image/png;base64,' + Buffer.from(data).toString('base64');
-      return { status: 'qr', qr };
+      return { status: 'qr', qr, isScreenshot: true };
     } catch {
       return { status: 'qr', qr: null };
     }
   }
+
   if (status === 'STARTING') return { status: 'connecting', qr: null };
   return { status: 'disconnected', qr: null };
 }
 
-async function startAndGetQR() {
-  await ensureStarted();
-  // Aguarda até 30s para sair do STARTING
-  for (let i = 0; i < 30; i++) {
-    const result = await getInstanceStatus();
-    if (result.status === 'open') return result;
-    if (result.status === 'qr' && result.qr) return result;
-    await new Promise(r => setTimeout(r, 1000));
-  }
-  return await getInstanceStatus();
+async function restartInstance(sessionName) {
+  await forceRestartSession(sessionName);
 }
 
-// Reinicia sessão completamente — chamado pelo endpoint /restart
-async function restartInstance() {
-  await forceRestartSession();
-}
-
-async function sendTextMessage({ phone, text }) {
+async function sendTextMessage({ sessionName, phone, text }) {
   const number = phone.replace(/\D/g, '');
-
-  // Verifica o chatId correto no WhatsApp (resolve formato 8 vs 9 dígitos)
-  const { data: check } = await waha.get(`/api/contacts/check-exists?phone=${number}&session=${SESSION}`);
-  if (!check.numberExists) {
-    throw new Error(`Número ${phone} não encontrado no WhatsApp`);
-  }
+  const { data: check } = await waha(sessionName).get(`/api/contacts/check-exists?phone=${number}&session=${sessionName}`);
+  if (!check.numberExists) throw new Error(`Número ${phone} não encontrado no WhatsApp`);
   const chatId = check.chatId;
-
-  console.log(`[waha] Enviando para ${chatId}`);
-  const { data } = await waha.post('/api/sendText', {
-    session: SESSION,
-    chatId,
-    text,
-  });
+  console.log(`[waha] Enviando para ${chatId} (sessão ${sessionName})`);
+  const { data } = await waha(sessionName).post('/api/sendText', { session: sessionName, chatId, text });
   console.log(`[waha] Resposta:`, JSON.stringify(data));
   return { success: true };
 }
 
-async function disconnectInstance() {
-  try {
-    await waha.post(`/api/sessions/${SESSION}/stop`);
-  } catch { /* ignora */ }
+async function disconnectInstance(sessionName) {
+  try { await waha(sessionName).post(`/api/sessions/${sessionName}/stop`); } catch { /* ignora */ }
 }
 
 module.exports = {
   connectInstance,
   getInstanceStatus,
-  startAndGetQR,
   restartInstance,
+  storeQR,
   sendTextMessage,
   disconnectInstance,
 };

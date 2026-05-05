@@ -1,42 +1,49 @@
 const express = require('express');
 const router = express.Router();
 const auth = require('../middleware/auth');
-const { PrismaClient } = require('@prisma/client');
 const {
   connectInstance,
   getInstanceStatus,
   restartInstance,
+  storeQR,
   disconnectInstance,
 } = require('../services/whatsapp.service');
 
-const prisma = new PrismaClient();
-
-async function getInstanceName(userId) {
-  const user = await prisma.user.findUnique({
-    where: { id: userId },
-    select: { instanceName: true },
-  });
-  return user?.instanceName || null;
+// Cada usuário usa seu próprio userId como nome de sessão no WAHA
+function sessionName(userId) {
+  return `user-${userId}`;
 }
 
-// POST /api/whatsapp/connect — inicia conexão em background
+// POST /api/whatsapp/webhook — recebe eventos do WAHA (sem autenticação)
+router.post('/webhook', async (req, res) => {
+  try {
+    const { event, payload, session } = req.body;
+    console.log('[webhook] evento:', event, 'sessão:', session, JSON.stringify(payload)?.slice(0, 120));
+
+    const qrString = payload?.qr || (event === 'qr' && payload?.qr);
+    if (qrString && session) {
+      storeQR(session, qrString);
+    }
+  } catch (e) {
+    console.error('[webhook] erro:', e.message);
+  }
+  res.sendStatus(200);
+});
+
+// POST /api/whatsapp/connect
 router.post('/connect', auth, async (req, res, next) => {
   try {
-    const instanceName = await getInstanceName(req.userId);
-    if (!instanceName) {
-      return res.status(400).json({ error: 'Configure um instanceName no seu perfil primeiro.' });
-    }
-    connectInstance(instanceName).catch(console.error);
+    connectInstance(sessionName(req.userId)).catch(console.error);
     res.json({ status: 'connecting' });
   } catch (err) {
     next(err);
   }
 });
 
-// POST /api/whatsapp/restart — força restart da sessão WAHA
+// POST /api/whatsapp/restart
 router.post('/restart', auth, async (req, res, next) => {
   try {
-    restartInstance().catch(console.error);
+    restartInstance(sessionName(req.userId)).catch(console.error);
     res.json({ status: 'restarting' });
   } catch (err) {
     next(err);
@@ -46,9 +53,7 @@ router.post('/restart', auth, async (req, res, next) => {
 // GET /api/whatsapp/status
 router.get('/status', auth, async (req, res, next) => {
   try {
-    const instanceName = await getInstanceName(req.userId);
-    if (!instanceName) return res.json({ status: 'disconnected', qr: null });
-    const result = await getInstanceStatus(instanceName);
+    const result = await getInstanceStatus(sessionName(req.userId));
     res.json(result);
   } catch (err) {
     next(err);
@@ -59,10 +64,8 @@ router.get('/status', auth, async (req, res, next) => {
 router.post('/send', auth, async (req, res, next) => {
   try {
     const { phone, text } = req.body;
-    const instanceName = await getInstanceName(req.userId);
-    if (!instanceName) return res.status(400).json({ error: 'Sem instância configurada' });
     const { sendTextMessage } = require('../services/whatsapp.service');
-    await sendTextMessage({ instanceName, phone, text });
+    await sendTextMessage({ sessionName: sessionName(req.userId), phone, text });
     res.json({ success: true });
   } catch (err) {
     next(err);
@@ -72,8 +75,7 @@ router.post('/send', auth, async (req, res, next) => {
 // DELETE /api/whatsapp/disconnect
 router.delete('/disconnect', auth, async (req, res, next) => {
   try {
-    const instanceName = await getInstanceName(req.userId);
-    if (instanceName) await disconnectInstance(instanceName);
+    await disconnectInstance(sessionName(req.userId));
     res.json({ success: true });
   } catch (err) {
     next(err);
